@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 
-  <title>WebXR 半カプセル 実寸テスト</title>
+  <title>JPDR WebXR | 実寸・1/100切替AR</title>
 
   <style>
     html,
@@ -35,7 +35,7 @@
     #statusLabel {
       position: fixed;
       left: 50%;
-      bottom: 286px;
+      bottom: 310px;
       transform: translateX(-50%);
       padding: 8px 12px;
       border-radius: 999px;
@@ -45,14 +45,16 @@
       font-weight: 700;
       z-index: 20;
       pointer-events: none;
-      white-space: nowrap;
+      max-width: calc(100vw - 24px);
+      text-align: center;
+      white-space: normal;
     }
 
     #controls {
       position: fixed;
       left: 10px;
       right: 10px;
-      bottom: 112px;
+      bottom: 160px;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -108,11 +110,39 @@
     #moveStepToggle {
       position: fixed;
       right: 16px;
-      bottom: 78px;
+      bottom: 68px;
       min-width: 92px;
       background: rgba(255, 255, 255, 0.95);
       color: #111;
       z-index: 40;
+    }
+
+    /* 表示切替: 削除の上 / 移動量切替と同じ高さ */
+    #viewToggle {
+      position: fixed;
+      left: 16px;
+      bottom: 68px;
+      min-width: 96px;
+      background: rgba(255, 255, 255, 0.95);
+      color: #111;
+      z-index: 40;
+    }
+
+    /* 縮尺切替: 表示切替ボタンの上 */
+    #scaleToggle {
+      position: fixed;
+      left: 16px;
+      bottom: 112px;
+      min-width: 96px;
+      background: rgba(255, 255, 255, 0.95);
+      color: #111;
+      z-index: 40;
+    }
+
+    #loadMessage {
+      margin-top: 4px;
+      font-size: 12px;
+      font-weight: 600;
     }
 
     .control-button:active {
@@ -123,13 +153,14 @@
 
 <body>
   <div id="info">
-    WebXR 半カプセル 実寸テスト<br>
-    地面をタップすると模型を1個だけ配置します。<br>
-    実寸表示です。移動量と回転角度を右下ボタンで切替できます。
+    JPDR WebXR 実寸・1/100切替AR<br>
+    地面をタップするとJPDRを1個だけ配置します。<br>
+    縮尺・表示対象をAR中に切替できます。位置と角度は維持されます。
+    <div id="loadMessage" role="status" aria-live="polite">JPDR.glb を読み込み中…</div>
   </div>
 
   <div id="statusLabel">
-    未配置 / 角度 5°
+    読み込み中 / 角度 5° / 移動 10cm
   </div>
 
   <div id="controls">
@@ -150,12 +181,25 @@
   </div>
 
   <button class="control-button" id="deleteModel">削除</button>
+  <button class="control-button" id="viewToggle">表示 全体</button>
+  <button class="control-button" id="scaleToggle">縮尺 1/1</button>
   <button class="control-button" id="moveStepToggle">移動 10cm</button>
   <button class="control-button" id="angleToggle">角度 5°</button>
 
+  <!-- three.jsのアドオンが内部で参照するthreeをimport mapで解決する -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+
   <script type="module">
-    import * as THREE from "https://unpkg.com/three@0.160.0/build/three.module.js";
-    import { ARButton } from "https://unpkg.com/three@0.160.0/examples/jsm/webxr/ARButton.js";
+    import * as THREE from "three";
+    import { ARButton } from "three/addons/webxr/ARButton.js";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
     let camera;
     let scene;
@@ -165,8 +209,25 @@
     let hitTestSource = null;
     let hitTestSourceRequested = false;
 
-    // 配置できる模型は1個だけ
+    // index.htmlと同じ場所にJPDR.glbを配置する
+    const MODEL_URL = "./JPDR.glb";
+    // 同じGLBを使い、実寸(1/1)・縮小(1/100)をAR中に切り替える。
+    // 拡大縮小の中心はGLBの原点（格納容器の底面中心付近）。
+    const scaleModes = [
+      { label: "1/1", value: 1 },
+      { label: "1/100", value: 0.01 }
+    ];
+    let scaleModeIndex = 0; // 初期状態は実寸
+
+    // GLBは最初に1回だけ読み込み、配置するときに複製する
+    let modelTemplate = null;
+    let modelLoadState = "loading";
+
+    // 同時に配置できる模型は1個だけ
     let placedModel = null;
+
+    // 表示モード: all = 全体 / shell = 格納容器の外殻のみ
+    let viewMode = "all";
 
     // 移動量：10cm / 1m / 5m を切り替え
     const moveSteps = [
@@ -190,6 +251,9 @@
     const deleteModelButton = document.getElementById("deleteModel");
     const angleToggleButton = document.getElementById("angleToggle");
     const moveStepToggleButton = document.getElementById("moveStepToggle");
+    const viewToggleButton = document.getElementById("viewToggle");
+    const scaleToggleButton = document.getElementById("scaleToggle");
+    const loadMessage = document.getElementById("loadMessage");
 
     const moveForwardButton = document.getElementById("moveForward");
     const moveBackButton = document.getElementById("moveBack");
@@ -202,7 +266,9 @@
         event.target.closest("#controls") ||
         event.target.closest("#deleteModel") ||
         event.target.closest("#angleToggle") ||
-        event.target.closest("#moveStepToggle")
+        event.target.closest("#moveStepToggle") ||
+        event.target.closest("#viewToggle") ||
+        event.target.closest("#scaleToggle")
       ) {
         event.preventDefault();
       }
@@ -213,9 +279,12 @@
       event.stopPropagation();
     }
 
+    // pointerdown時はclickを妨げないように伝播だけ止める
     const allButtons = document.querySelectorAll(".control-button");
     allButtons.forEach(function(button) {
-      button.addEventListener("pointerdown", stopButtonEvent);
+      button.addEventListener("pointerdown", function(event) {
+        event.stopPropagation();
+      });
     });
 
     rotateLeftButton.addEventListener("click", function(event) {
@@ -262,6 +331,30 @@
       updateStatus("移動 " + getCurrentMoveStepText());
     });
 
+    viewToggleButton.addEventListener("click", function(event) {
+      stopButtonEvent(event);
+
+      viewMode = viewMode === "all" ? "shell" : "all";
+      viewToggleButton.textContent = viewMode === "all" ? "表示 全体" : "表示 格納容器";
+
+      if (placedModel) applyViewMode(placedModel);
+      updateStatus(viewMode === "all" ? "JPDR全体を表示" : "格納容器のみ表示");
+    });
+
+    scaleToggleButton.addEventListener("click", function(event) {
+      stopButtonEvent(event);
+
+      scaleModeIndex = (scaleModeIndex + 1) % scaleModes.length;
+      updateScaleButton();
+
+      if (placedModel) {
+        // 外側の配置グループだけを拡大縮小するため、
+        // 床で決めた位置・Y軸回転・表示対象が変わらない。
+        placedModel.scale.setScalar(scaleModes[scaleModeIndex].value);
+      }
+      updateStatus("縮尺を " + getCurrentScaleText() + " に変更");
+    });
+
     deleteModelButton.addEventListener("click", function(event) {
       stopButtonEvent(event);
 
@@ -303,6 +396,14 @@
       angleToggleButton.textContent = "角度 " + getCurrentAngleText();
     }
 
+    function getCurrentScaleText() {
+      return scaleModes[scaleModeIndex].label;
+    }
+
+    function updateScaleButton() {
+      scaleToggleButton.textContent = "縮尺 " + getCurrentScaleText();
+    }
+
     function getCurrentMoveStepText() {
       return moveSteps[moveStepIndex].label;
     }
@@ -340,14 +441,17 @@
     }
 
     function updateStatus(message) {
-      const base = placedModel ? "配置済み" : "未配置";
+      const base = placedModel ? "配置済み" :
+                   modelLoadState === "loading" ? "読み込み中" :
+                   modelLoadState === "error" ? "読み込み失敗" : "未配置";
       const angle = "角度 " + getCurrentAngleText();
       const move = "移動 " + getCurrentMoveStepText();
+      const scale = "縮尺 " + getCurrentScaleText();
 
       if (message) {
-        statusLabel.textContent = message + " / " + angle + " / " + move;
+        statusLabel.textContent = message + " / " + angle + " / " + move + " / " + scale;
       } else {
-        statusLabel.textContent = base + " / " + angle + " / " + move;
+        statusLabel.textContent = base + " / " + angle + " / " + move + " / " + scale;
       }
     }
 
@@ -360,8 +464,8 @@
       camera = new THREE.PerspectiveCamera(
         70,
         window.innerWidth / window.innerHeight,
-        0.01,
-        200
+        0.05,
+        300
       );
 
       const light = new THREE.HemisphereLight(0xffffff, 0xbbbbff, 2);
@@ -372,7 +476,8 @@
         alpha: true
       });
 
-      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.setSize(window.innerWidth, window.innerHeight);
       renderer.xr.enabled = true;
 
@@ -404,190 +509,93 @@
 
       updateAngleButton();
       updateMoveStepButton();
+      updateScaleButton();
       updateStatus();
 
+      loadJPDR();
       window.addEventListener("resize", onWindowResize);
     }
 
     function onSelect() {
-      if (!reticle.visible) {
+      if (!reticle.visible) return;
+      if (!modelTemplate) {
+        updateStatus(modelLoadState === "error" ? "GLB読み込み失敗" : "GLB読み込み中");
         return;
       }
 
-      // 1個までなので、既存模型があれば削除して置き直す
-      if (placedModel) {
-        scene.remove(placedModel);
-        placedModel = null;
-      }
+      // 1個だけ配置する。再タップ時は置き直す
+      if (placedModel) scene.remove(placedModel);
 
-      const model = createHalfCapsuleFullScaleModel();
+      const model = new THREE.Group();
+      model.name = "JPDR_AR_root";
+      const imported = modelTemplate.clone(true);
+      model.add(imported);
+      model.scale.setScalar(scaleModes[scaleModeIndex].value);
+      applyViewMode(model);
 
+      // GLBの原点(格納容器の底面中心付近)を床のヒット位置へ
       model.position.setFromMatrixPosition(reticle.matrix);
       model.quaternion.setFromRotationMatrix(reticle.matrix);
 
       scene.add(model);
       placedModel = model;
-
-      updateStatus("配置しました");
+      updateStatus("JPDRを配置しました");
     }
 
-    function createHalfCapsuleFullScaleModel() {
-      const group = new THREE.Group();
-
-      // 実寸モデル
-      // 全高: 24.0m
-      // 半径: 7.6m
-      // 上部半球高さ: 7.6m
-      // 円筒部高さ: 24.0m - 7.6m = 16.4m
-      const totalHeight = 24.0;
-      const radius = 7.6;
-      const cylinderHeight = totalHeight - radius;
-
-      const bodyMaterial = new THREE.MeshStandardMaterial({
-        color: 0x2580ff,
-        transparent: true,
-        opacity: 0.35,
-        depthWrite: false,
-        side: THREE.DoubleSide
-      });
-
-      // 円筒部: GL=0 から +16.4m
-      const cylinderGeometry = new THREE.CylinderGeometry(
-        radius,
-        radius,
-        cylinderHeight,
-        128,
-        1,
-        false
-      );
-
-      const cylinder = new THREE.Mesh(cylinderGeometry, bodyMaterial);
-      cylinder.position.y = cylinderHeight / 2;
-      group.add(cylinder);
-
-      const cylinderEdges = new THREE.EdgesGeometry(cylinderGeometry);
-      const cylinderLine = new THREE.LineSegments(
-        cylinderEdges,
-        new THREE.LineBasicMaterial({ color: 0x0055ff })
-      );
-      cylinderLine.position.y = cylinderHeight / 2;
-      group.add(cylinderLine);
-
-      // 上部半球: 半球中心を円筒部上端に置く
-      const hemisphereGeometry = new THREE.SphereGeometry(
-        radius,
-        128,
-        48,
-        0,
-        Math.PI * 2,
-        0,
-        Math.PI / 2
-      );
-
-      const hemisphere = new THREE.Mesh(hemisphereGeometry, bodyMaterial);
-      hemisphere.position.y = cylinderHeight;
-      group.add(hemisphere);
-
-      const hemisphereEdges = new THREE.EdgesGeometry(hemisphereGeometry);
-      const hemisphereLine = new THREE.LineSegments(
-        hemisphereEdges,
-        new THREE.LineBasicMaterial({ color: 0x0055ff })
-      );
-      hemisphereLine.position.y = cylinderHeight;
-      group.add(hemisphereLine);
-
-      // GL面の外周リング
-      const groundRingGeometry = new THREE.RingGeometry(
-        radius - 0.08,
-        radius + 0.08,
-        128
-      ).rotateX(-Math.PI / 2);
-
-      const groundRingMaterial = new THREE.MeshBasicMaterial({
-        color: 0xffaa00,
-        side: THREE.DoubleSide
-      });
-
-      const groundRing = new THREE.Mesh(groundRingGeometry, groundRingMaterial);
-      groundRing.position.y = 0.02;
-      group.add(groundRing);
-
-      // 円筒部と半球の境界リング
-      const shoulderRingGeometry = new THREE.RingGeometry(
-        radius - 0.06,
-        radius + 0.06,
-        128
-      ).rotateX(-Math.PI / 2);
-
-      const shoulderRingMaterial = new THREE.MeshBasicMaterial({
-        color: 0xffff00,
-        side: THREE.DoubleSide
-      });
-
-      const shoulderRing = new THREE.Mesh(shoulderRingGeometry, shoulderRingMaterial);
-      shoulderRing.position.y = cylinderHeight;
-      group.add(shoulderRing);
-
-      // 配置中心十字マーカー
-      const centerCross = createCrossMarker(1.2, 0.08, 0xff3333);
-      centerCross.position.y = 0.04;
-      group.add(centerCross);
-
-      return group;
+    function isReactorShellMesh(object) {
+      // このGLBに実在するメッシュ名: reactor_shell.dae_mesh_0_0 / _1_1
+      return object.isMesh && object.name.startsWith("reactor_shell.");
     }
 
-    function createRectangleFrame(width, depth, color) {
-      const group = new THREE.Group();
-
-      const barThickness = 0.006;
-      const barHeight = 0.006;
-
-      const material = new THREE.MeshBasicMaterial({
-        color: color
+    function applyViewMode(model) {
+      model.traverse(function(object) {
+        if (!object.isMesh) return;
+        object.visible = viewMode === "all" || isReactorShellMesh(object);
       });
-
-      const longBarGeometry = new THREE.BoxGeometry(width, barHeight, barThickness);
-      const shortBarGeometry = new THREE.BoxGeometry(barThickness, barHeight, depth);
-
-      const front = new THREE.Mesh(longBarGeometry, material);
-      front.position.z = -depth / 2;
-      group.add(front);
-
-      const back = new THREE.Mesh(longBarGeometry, material);
-      back.position.z = depth / 2;
-      group.add(back);
-
-      const left = new THREE.Mesh(shortBarGeometry, material);
-      left.position.x = -width / 2;
-      group.add(left);
-
-      const right = new THREE.Mesh(shortBarGeometry, material);
-      right.position.x = width / 2;
-      group.add(right);
-
-      return group;
     }
 
-    function createCrossMarker(length, thickness, color) {
-      const group = new THREE.Group();
+    function loadJPDR() {
+      const loader = new GLTFLoader();
 
-      const material = new THREE.MeshBasicMaterial({
-        color: color
-      });
+      loader.load(
+        MODEL_URL,
+        function(gltf) {
+          modelTemplate = gltf.scene;
+          modelLoadState = "ready";
 
-      const xBar = new THREE.Mesh(
-        new THREE.BoxGeometry(length, thickness, thickness),
-        material
+          let meshCount = 0;
+          let shellCount = 0;
+          modelTemplate.traverse(function(object) {
+            if (object.isMesh) {
+              meshCount++;
+              if (isReactorShellMesh(object)) shellCount++;
+            }
+          });
+
+          loadMessage.textContent =
+            "JPDR.glb 読み込み完了 (" + meshCount + "メッシュ)";
+
+          if (!shellCount) {
+            viewToggleButton.disabled = true;
+            loadMessage.textContent += " / 格納容器メッシュを識別できません";
+          }
+
+          updateStatus("読み込み完了 / 配置できます");
+        },
+        function(event) {
+          if (event.total > 0) {
+            const percent = Math.round(event.loaded / event.total * 100);
+            loadMessage.textContent = "JPDR.glb 読み込み中… " + percent + "%";
+          }
+        },
+        function(error) {
+          console.error("JPDR.glb 読み込み失敗:", error);
+          modelLoadState = "error";
+          loadMessage.textContent =
+            "読み込み失敗: index.html と同じ場所に JPDR.glb を置いてください。";
+          updateStatus("GLB読み込み失敗");
+        }
       );
-      group.add(xBar);
-
-      const zBar = new THREE.Mesh(
-        new THREE.BoxGeometry(thickness, thickness, length),
-        material
-      );
-      group.add(zBar);
-
-      return group;
     }
 
     function onWindowResize() {
